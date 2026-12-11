@@ -15,7 +15,7 @@ import Review from "../models/Review.js";
 import Wishlist from "../models/Wishlist.js";
 import Notification from "../models/notification.js";
 import createNotification from "../middlewares/userNotification.js";
-import razorpay from "../middlewares/razorpay.js";
+import razorpay, {razorpayKeySecret} from "../middlewares/razorpay.js";
 import stripe from "../middlewares/stripe.js";
 import Payment from "../models/Payment.js";
 
@@ -2299,6 +2299,7 @@ export const createRazorpayOrder = async (req, res) => {
 
 
 // 3. Verify Razorpay Payment
+
 export const verifyRazorpayPayment = async (req, res) => {
     try {
         const {
@@ -2306,28 +2307,41 @@ export const verifyRazorpayPayment = async (req, res) => {
             razorpay_payment_id,
             razorpay_signature
         } = req.body;
-        if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+
+        // 1. Required details check
+        if (
+            !razorpay_order_id ||
+            !razorpay_payment_id ||
+            !razorpay_signature
+        ) {
             return res.status(400).json({
                 success: false,
                 message: "Razorpay Payment Details Are Required"
             });
         }
-        if (!razorpay) {
+
+        // 2. Razorpay configuration check
+        if (!razorpay || !razorpayKeySecret) {
             return res.status(503).json({
                 success: false,
                 message: "Razorpay Configuration Missing"
             });
         }
+
+        // 3. Find payment record
         const payment = await Payment.findOne({
             razorpayOrderId: razorpay_order_id,
             user: req.userId
         });
+
         if (!payment) {
             return res.status(404).json({
                 success: false,
                 message: "Payment Record Not Found"
             });
         }
+
+        // 4. Already paid check
         if (payment.status === "paid") {
             return res.status(200).json({
                 success: true,
@@ -2335,45 +2349,76 @@ export const verifyRazorpayPayment = async (req, res) => {
                 payment
             });
         }
-        const body = razorpay_order_id + "|" + razorpay_payment_id;
+
+        // 5. Generate expected signature
+        const body =
+            razorpay_order_id + "|" + razorpay_payment_id;
+
         const expectedSignature = crypto
-            .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+            .createHmac("sha256", razorpayKeySecret)
             .update(body)
             .digest("hex");
-        const signatureBuffer = Buffer.from(razorpay_signature, "hex");
-        const expectedBuffer = Buffer.from(expectedSignature, "hex");
+
+        // 6. Verify signature safely
+        const signatureBuffer = Buffer.from(
+            razorpay_signature,
+            "hex"
+        );
+
+        const expectedBuffer = Buffer.from(
+            expectedSignature,
+            "hex"
+        );
+
         const isValidSignature =
             signatureBuffer.length === expectedBuffer.length &&
-            crypto.timingSafeEqual(signatureBuffer, expectedBuffer);
+            signatureBuffer.length > 0 &&
+            crypto.timingSafeEqual(
+                signatureBuffer,
+                expectedBuffer
+            );
+
         if (!isValidSignature) {
             payment.status = "failed";
             payment.failureReason = "Invalid Razorpay Signature";
             await payment.save();
+
             return res.status(400).json({
                 success: false,
                 message: "Invalid Payment Signature"
             });
         }
+
+        // 7. Fetch payment details from Razorpay
         const razorpayPayment = await razorpay.payments.fetch(
             razorpay_payment_id
         );
+
+        // 8. Verify order, amount, currency and captured status
         if (
             razorpayPayment.order_id !== razorpay_order_id ||
-            Number(razorpayPayment.amount) !== convertToPaise(payment.amount) ||
+            Number(razorpayPayment.amount) !==
+                convertToPaise(payment.amount) ||
             razorpayPayment.currency !== "INR" ||
             razorpayPayment.status !== "captured"
         ) {
             return res.status(400).json({
                 success: false,
-                message: "Payment Is Not Captured Or Details Do Not Match"
+                message:
+                    "Payment Is Not Captured Or Details Do Not Match"
             });
         }
+
+        // 9. Update payment record
         payment.razorpayPaymentId = razorpay_payment_id;
         payment.transactionId = razorpay_payment_id;
         payment.status = "paid";
         payment.paidAt = new Date();
         payment.failureReason = "";
+
         await payment.save();
+
+        // 10. Update booking payment status
         await Booking.findByIdAndUpdate(payment.booking, {
             paymentMethod: "Razorpay",
             paymentStatus: "paid",
@@ -2381,13 +2426,17 @@ export const verifyRazorpayPayment = async (req, res) => {
             razorpay_order_id,
             razorpay_payment_id
         });
+
+        // 11. Success response
         return res.status(200).json({
             success: true,
             message: "Razorpay Payment Verified Successfully",
             payment
         });
+
     } catch (error) {
-        console.log("Razorpay Verify Error:", error);
+        console.error("Razorpay Verify Error:", error);
+
         return res.status(500).json({
             success: false,
             message: error.message
